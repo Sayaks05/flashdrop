@@ -42,6 +42,7 @@ Questions and answers from building flashdrop, organized by phase. Each answer i
   - [Q30. A method with 7 parameters: how do you stop callers passing them in the wrong order?](#q30-a-method-with-7-parameters-how-do-you-stop-callers-passing-them-in-the-wrong-order)
   - [Q31. Anatomy of `DropService`](#q31-anatomy-of-dropservice-the-request-the-3-fields-requiredargsconstructor-springs-transactional-and-what-belongs-where)
   - [Q32. Will this project have multithreading?](#q32-will-this-project-have-multithreading)
+  - [Q33. Mapping exceptions to HTTP statuses, and why a failed insert still uses up an id](#q33-mapping-exceptions-to-http-statuses-and-why-a-failed-insert-still-uses-up-an-id)
 - [Mistakes Log](#mistakes-log)
 
 ---
@@ -1281,6 +1282,41 @@ flowchart LR
 
 ---
 
+### Q33. Mapping exceptions to HTTP statuses, and why a failed insert still uses up an id
+
+**Without a handler**, any exception that escapes a controller becomes **500 Internal Server Error**, even when the caller sent bad data. A `@RestControllerAdvice` class catches exceptions from all controllers and picks the status:
+
+| Exception | Meaning | Status |
+|---|---|---|
+| `IllegalArgumentException` | The caller sent invalid data | 400 Bad Request |
+| `IllegalStateException` | Valid request, but it conflicts with the current state (e.g. ending an ENDED drop) | 409 Conflict |
+| Anything unhandled (e.g. `DataIntegrityViolationException`) | A bug: our Java validation missed something the DB caught | 500 |
+
+`ProblemDetail` (RFC 9457) gives every error the same JSON shape: `status`, `title`, `detail`, `instance`.
+
+**What the test showed.** `maxPerUser: 0` passed the service check, reached the INSERT, and was rejected by the DB's `CHECK (max_per_user > 0)`, which surfaced as a 500. The DB safety net (Q10) worked, but a 500 for bad input means the Java validation was incomplete. Fix: the `Drop` constructor checks `maxPerUser > 0`, so it fails fast with a 400. A 500 should mean "we have a bug", never "you sent bad input".
+
+**Why the next id is 3, not 2:**
+
+```mermaid
+sequenceDiagram
+    participant A as App
+    participant DB as PostgreSQL
+    A->>DB: INSERT drop (valid)
+    Note over DB: nextval() = 1, row saved
+    A->>DB: INSERT drop (max_per_user = 0)
+    Note over DB: nextval() = 2, then CHECK fails, ROLLBACK
+    Note over DB: the sequence stays at 2 (never rolled back)
+    A->>DB: INSERT drop (valid)
+    Note over DB: nextval() = 3
+```
+
+Sequences are **never rolled back**. If they were, every inserting transaction would have to wait for the others to finish before taking a number, which would serialize all inserts. So gaps in ids are normal and expected: never use ids as a row count, and never expect them to be consecutive.
+
+> **Interview answer:** "A global `@RestControllerAdvice` maps domain exceptions to 400 or 409 with ProblemDetail, so a 500 always means a real bug. Database sequences aren't transactional, so failed or rolled-back inserts leave gaps in ids by design, for concurrency."
+
+---
+
 ## Mistakes Log
 
 Real mistakes made during the build, kept so they aren't repeated.
@@ -1342,6 +1378,11 @@ Real mistakes made during the build, kept so they aren't repeated.
 | 1 | `import jakarta.transaction.Transactional` | `org.springframework.transaction.annotation.Transactional` | Use Spring's version in Spring code: it supports `readOnly`, `propagation`, `rollbackFor` |
 | 1 | `.orElse(() throw new ...)` | `.orElseThrow(() -> new ...)` | `orElse` takes a fallback value; `orElseThrow` takes a lambda that *creates* the exception. A lambda is `() -> expression`, and `throw` isn't written inside it |
 | 1 | `new Drop(product, name, price, maxPerUser)` with `startsAt`/`endsAt` missing, and an unclosed `(` | Pass all 6 arguments in the constructor's order, and close every `(` | Check the constructor's signature when calling it. Count the brackets on long lines |
+| 1 | Thought `@Transactional` doesn't roll back for "children" exceptions | Children of `RuntimeException` (like `IllegalArgumentException`) **do** roll back. Only checked exceptions (children of `Exception` but not of `RuntimeException`) commit by default | Follow the `extends` chain to the top: reaching `RuntimeException` means unchecked, so it rolls back |
+| 1 | `URI.create("/api/drops" + id)` | `"/api/drops/" + id` | String concatenation adds nothing between the parts: it produced `/api/drops7`. Same lesson as the missing spaces in the error messages |
+| 1 | Predicted the next id after a failed insert would be 2 | It's 3: the failed INSERT already took 2 from the sequence | Sequences are never rolled back. Gaps in ids are normal |
+| 1 | `Drop` constructor didn't check `maxPerUser > 0` | Add the check, so it's a 400 instead of a DB error (500) | Mirror every DB `CHECK` in the entity. The DB is the safety net, not the first line of validation |
+| 1 | Predicted `"price": 0` would save, because the Java code has no check | The DB `CHECK (price > 0)` rejects it, so it returns 500 and nothing is saved | No Java check doesn't mean no check: the DB constraints still apply. Trace the request all the way to the INSERT |
 | 1 | Error message `"Not in Correct State"` | `"Drop " + id + " can't go live from " + status` | Messages should say which object, which action, and which state. Logs are read during incidents |
 
 **Takeaway from Phase 1 schema work:** "It ran without errors" isn't the same as "it's correct". Syntax errors appear immediately; logic errors only appear with data at the boundaries. Test valid and invalid rows against every constraint.

@@ -50,6 +50,9 @@ public class Drop {
         if (!endsAt.isAfter(startsAt)) {
             throw new IllegalArgumentException("endsAt must be after startsAt");
         }
+        if(maxPerUser <= 0 ){
+            throw new IllegalArgumentException("maxPerUser must be > 0");
+        }
         this.product = product;
         this.name = name;
         this.price = price;
