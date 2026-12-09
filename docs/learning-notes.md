@@ -42,6 +42,8 @@ Questions and answers from building flashdrop, organized by phase. Each answer i
   - [Q30. A method with 7 parameters: how do you stop callers passing them in the wrong order?](#q30-a-method-with-7-parameters-how-do-you-stop-callers-passing-them-in-the-wrong-order)
   - [Q31. Anatomy of `DropService`](#q31-anatomy-of-dropservice-the-request-the-3-fields-requiredargsconstructor-springs-transactional-and-what-belongs-where)
   - [Q32. Will this project have multithreading?](#q32-will-this-project-have-multithreading)
+  - [Q33. Mapping exceptions to HTTP statuses, and why a failed insert still uses up an id](#q33-mapping-exceptions-to-http-statuses-and-why-a-failed-insert-still-uses-up-an-id)
+  - [Q34. Why does `Instant.now()` inside an entity make tests flaky?](#q34-why-does-instantnow-inside-an-entity-make-tests-flaky)
 - [Mistakes Log](#mistakes-log)
 
 ---
@@ -1281,6 +1283,61 @@ flowchart LR
 
 ---
 
+### Q33. Mapping exceptions to HTTP statuses, and why a failed insert still uses up an id
+
+**Without a handler**, any exception that escapes a controller becomes **500 Internal Server Error**, even when the caller sent bad data. A `@RestControllerAdvice` class catches exceptions from all controllers and picks the status:
+
+| Exception | Meaning | Status |
+|---|---|---|
+| `IllegalArgumentException` | The caller sent invalid data | 400 Bad Request |
+| `IllegalStateException` | Valid request, but it conflicts with the current state (e.g. ending an ENDED drop) | 409 Conflict |
+| Anything unhandled (e.g. `DataIntegrityViolationException`) | A bug: our Java validation missed something the DB caught | 500 |
+
+`ProblemDetail` (RFC 9457) gives every error the same JSON shape: `status`, `title`, `detail`, `instance`.
+
+**What the test showed.** `maxPerUser: 0` passed the service check, reached the INSERT, and was rejected by the DB's `CHECK (max_per_user > 0)`, which surfaced as a 500. The DB safety net (Q10) worked, but a 500 for bad input means the Java validation was incomplete. Fix: the `Drop` constructor checks `maxPerUser > 0`, so it fails fast with a 400. A 500 should mean "we have a bug", never "you sent bad input".
+
+**Why the next id is 3, not 2:**
+
+```mermaid
+sequenceDiagram
+    participant A as App
+    participant DB as PostgreSQL
+    A->>DB: INSERT drop (valid)
+    Note over DB: nextval() = 1, row saved
+    A->>DB: INSERT drop (max_per_user = 0)
+    Note over DB: nextval() = 2, then CHECK fails, ROLLBACK
+    Note over DB: the sequence stays at 2 (never rolled back)
+    A->>DB: INSERT drop (valid)
+    Note over DB: nextval() = 3
+```
+
+Sequences are **never rolled back**. If they were, every inserting transaction would have to wait for the others to finish before taking a number, which would serialize all inserts. So gaps in ids are normal and expected: never use ids as a row count, and never expect them to be consecutive.
+
+> **Interview answer:** "A global `@RestControllerAdvice` maps domain exceptions to 400 or 409 with ProblemDetail, so a 500 always means a real bug. Database sequences aren't transactional, so failed or rolled-back inserts leave gaps in ids by design, for concurrency."
+
+---
+
+### Q34. Why does `Instant.now()` inside an entity make tests flaky?
+
+**Answer.** The result depends on **when** the test runs. A test that creates a drop ending on `2026-12-05` passes on 1 December and fails on 6 December, with **no code change**. It's a time bomb in the test suite.
+
+**Fix (Phase 3):** inject a `java.time.Clock` instead of calling `Instant.now()` directly. Production uses `Clock.systemUTC()`; tests use `Clock.fixed(...)`, so "now" is always the same instant.
+
+```java
+// production
+Instant now = clock.instant();   // real time
+
+// test
+Clock clock = Clock.fixed(Instant.parse("2026-12-01T09:00:00Z"), ZoneOffset.UTC);
+```
+
+**Real-life example:** a recipe that says "bake until the clock shows 7pm" only works if you start at 6pm. "Bake for 1 hour" works any time. A fixed clock turns the first into the second.
+
+> **Interview answer:** "Anything that reads the current time takes a `Clock` dependency. Production injects the system clock; tests inject a fixed clock, so time-based rules are deterministic and testable at exact boundaries."
+
+---
+
 ## Mistakes Log
 
 Real mistakes made during the build, kept so they aren't repeated.
@@ -1342,6 +1399,15 @@ Real mistakes made during the build, kept so they aren't repeated.
 | 1 | `import jakarta.transaction.Transactional` | `org.springframework.transaction.annotation.Transactional` | Use Spring's version in Spring code: it supports `readOnly`, `propagation`, `rollbackFor` |
 | 1 | `.orElse(() throw new ...)` | `.orElseThrow(() -> new ...)` | `orElse` takes a fallback value; `orElseThrow` takes a lambda that *creates* the exception. A lambda is `() -> expression`, and `throw` isn't written inside it |
 | 1 | `new Drop(product, name, price, maxPerUser)` with `startsAt`/`endsAt` missing, and an unclosed `(` | Pass all 6 arguments in the constructor's order, and close every `(` | Check the constructor's signature when calling it. Count the brackets on long lines |
+| 1 | Thought `@Transactional` doesn't roll back for "children" exceptions | Children of `RuntimeException` (like `IllegalArgumentException`) **do** roll back. Only checked exceptions (children of `Exception` but not of `RuntimeException`) commit by default | Follow the `extends` chain to the top: reaching `RuntimeException` means unchecked, so it rolls back |
+| 1 | `URI.create("/api/drops" + id)` | `"/api/drops/" + id` | String concatenation adds nothing between the parts: it produced `/api/drops7`. Same lesson as the missing spaces in the error messages |
+| 1 | Predicted the next id after a failed insert would be 2 | It's 3: the failed INSERT already took 2 from the sequence | Sequences are never rolled back. Gaps in ids are normal |
+| 1 | `Drop` constructor didn't check `maxPerUser > 0` | Add the check, so it's a 400 instead of a DB error (500) | Mirror every DB `CHECK` in the entity. The DB is the safety net, not the first line of validation |
+| 1 | Predicted `"price": 0` would save, because the Java code has no check | The DB `CHECK (price > 0)` rejects it, so it returns 500 and nothing is saved | No Java check doesn't mean no check: the DB constraints still apply. Trace the request all the way to the INSERT |
+| 1 | `DropTest.java` created in `src/main/java` | `src/test/java/com/flashdrop/catalog/` | Test dependencies (`<scope>test</scope>`) are only visible to `src/test`. Tests in `src/main` also ship inside the production jar |
+| 1 | Accepted the IDE quick-fix that added `junit:junit` (JUnit 4) to `pom.xml` | Revert `pom.xml`; JUnit 5 + AssertJ are already included by the `*-test` starters | When an import fails, first check *where* the file is, before adding dependencies. Don't let the IDE add libraries you didn't choose |
+| 1 | `import org.junit.Test` and Hamcrest's `assertThat` | `org.junit.jupiter.api.Test` and `org.assertj.core.api.Assertions.assertThat` | `org.junit.Test` is JUnit 4; `org.junit.jupiter` is JUnit 5. Mixing them means tests silently don't run |
+| 1 | Boundary of "endsAt after startsAt" answered with a different rule (endsAt not in the past) | The boundary is `endsAt == startsAt` (must throw) and `startsAt + 1s` (must pass) | Boundary value analysis tests the edge of the *same* rule: exactly on the line, and one step either side. A new rule is a separate test |
 | 1 | Error message `"Not in Correct State"` | `"Drop " + id + " can't go live from " + status` | Messages should say which object, which action, and which state. Logs are read during incidents |
 
 **Takeaway from Phase 1 schema work:** "It ran without errors" isn't the same as "it's correct". Syntax errors appear immediately; logic errors only appear with data at the boundaries. Test valid and invalid rows against every constraint.
