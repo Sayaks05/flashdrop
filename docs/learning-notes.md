@@ -43,6 +43,7 @@ Questions and answers from building flashdrop, organized by phase. Each answer i
   - [Q31. Anatomy of `DropService`](#q31-anatomy-of-dropservice-the-request-the-3-fields-requiredargsconstructor-springs-transactional-and-what-belongs-where)
   - [Q32. Will this project have multithreading?](#q32-will-this-project-have-multithreading)
   - [Q33. Mapping exceptions to HTTP statuses, and why a failed insert still uses up an id](#q33-mapping-exceptions-to-http-statuses-and-why-a-failed-insert-still-uses-up-an-id)
+  - [Q34. Why does `Instant.now()` inside an entity make tests flaky?](#q34-why-does-instantnow-inside-an-entity-make-tests-flaky)
 - [Mistakes Log](#mistakes-log)
 
 ---
@@ -1317,6 +1318,26 @@ Sequences are **never rolled back**. If they were, every inserting transaction w
 
 ---
 
+### Q34. Why does `Instant.now()` inside an entity make tests flaky?
+
+**Answer.** The result depends on **when** the test runs. A test that creates a drop ending on `2026-12-05` passes on 1 December and fails on 6 December, with **no code change**. It's a time bomb in the test suite.
+
+**Fix (Phase 3):** inject a `java.time.Clock` instead of calling `Instant.now()` directly. Production uses `Clock.systemUTC()`; tests use `Clock.fixed(...)`, so "now" is always the same instant.
+
+```java
+// production
+Instant now = clock.instant();   // real time
+
+// test
+Clock clock = Clock.fixed(Instant.parse("2026-12-01T09:00:00Z"), ZoneOffset.UTC);
+```
+
+**Real-life example:** a recipe that says "bake until the clock shows 7pm" only works if you start at 6pm. "Bake for 1 hour" works any time. A fixed clock turns the first into the second.
+
+> **Interview answer:** "Anything that reads the current time takes a `Clock` dependency. Production injects the system clock; tests inject a fixed clock, so time-based rules are deterministic and testable at exact boundaries."
+
+---
+
 ## Mistakes Log
 
 Real mistakes made during the build, kept so they aren't repeated.
@@ -1383,6 +1404,10 @@ Real mistakes made during the build, kept so they aren't repeated.
 | 1 | Predicted the next id after a failed insert would be 2 | It's 3: the failed INSERT already took 2 from the sequence | Sequences are never rolled back. Gaps in ids are normal |
 | 1 | `Drop` constructor didn't check `maxPerUser > 0` | Add the check, so it's a 400 instead of a DB error (500) | Mirror every DB `CHECK` in the entity. The DB is the safety net, not the first line of validation |
 | 1 | Predicted `"price": 0` would save, because the Java code has no check | The DB `CHECK (price > 0)` rejects it, so it returns 500 and nothing is saved | No Java check doesn't mean no check: the DB constraints still apply. Trace the request all the way to the INSERT |
+| 1 | `DropTest.java` created in `src/main/java` | `src/test/java/com/flashdrop/catalog/` | Test dependencies (`<scope>test</scope>`) are only visible to `src/test`. Tests in `src/main` also ship inside the production jar |
+| 1 | Accepted the IDE quick-fix that added `junit:junit` (JUnit 4) to `pom.xml` | Revert `pom.xml`; JUnit 5 + AssertJ are already included by the `*-test` starters | When an import fails, first check *where* the file is, before adding dependencies. Don't let the IDE add libraries you didn't choose |
+| 1 | `import org.junit.Test` and Hamcrest's `assertThat` | `org.junit.jupiter.api.Test` and `org.assertj.core.api.Assertions.assertThat` | `org.junit.Test` is JUnit 4; `org.junit.jupiter` is JUnit 5. Mixing them means tests silently don't run |
+| 1 | Boundary of "endsAt after startsAt" answered with a different rule (endsAt not in the past) | The boundary is `endsAt == startsAt` (must throw) and `startsAt + 1s` (must pass) | Boundary value analysis tests the edge of the *same* rule: exactly on the line, and one step either side. A new rule is a separate test |
 | 1 | Error message `"Not in Correct State"` | `"Drop " + id + " can't go live from " + status` | Messages should say which object, which action, and which state. Logs are read during incidents |
 
 **Takeaway from Phase 1 schema work:** "It ran without errors" isn't the same as "it's correct". Syntax errors appear immediately; logic errors only appear with data at the boundaries. Test valid and invalid rows against every constraint.

@@ -53,6 +53,9 @@ public class Drop {
         if(maxPerUser <= 0 ){
             throw new IllegalArgumentException("maxPerUser must be > 0");
         }
+        if(price.compareTo(BigDecimal.ZERO)<=0){
+            throw new IllegalArgumentException("price must be > 0");
+        }
         this.product = product;
         this.name = name;
         this.price = price;
